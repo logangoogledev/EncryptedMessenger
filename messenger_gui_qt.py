@@ -112,6 +112,16 @@ class Messenger(QWidget):
 
         splitter = QSplitter(Qt.Horizontal)
 
+        # ---------- PEER MANAGEMENT ---------- #
+
+        peer_layout = QHBoxLayout()
+        self.peer_input = QLineEdit()
+        self.peer_input.setPlaceholderText("Paste peer public key...")
+        add_peer_btn = QPushButton("Add Peer")
+        add_peer_btn.clicked.connect(self.add_peer)
+        peer_layout.addWidget(self.peer_input)
+        peer_layout.addWidget(add_peer_btn)
+
         # ---------- ROOM LIST ---------- #
 
         self.room_list = QListWidget()
@@ -125,6 +135,7 @@ class Messenger(QWidget):
         room_panel_widget = QWidget()
         room_panel_widget.setLayout(room_panel)
 
+        room_panel.addLayout(peer_layout)
         room_panel.addWidget(QLabel("Rooms"))
         room_panel.addWidget(self.room_list)
         room_panel.addWidget(create_room_btn)
@@ -140,6 +151,7 @@ class Messenger(QWidget):
 
         self.message_input = QLineEdit()
         self.message_input.setPlaceholderText("Type message...")
+        self.message_input.returnPressed.connect(self.send_message)
 
         send_btn = QPushButton("Send")
         send_btn.clicked.connect(self.send_message)
@@ -167,6 +179,32 @@ class Messenger(QWidget):
             args=(self.add_message,),
             daemon=True
         ).start()
+
+    # ---------------- PROFILE ---------------- #
+
+    def add_peer(self):
+        peer_hex = self.peer_input.text().strip()
+
+        if not peer_hex:
+            return
+
+        try:
+            peer_bytes = bytes.fromhex(peer_hex)
+            peer_key = PublicKey(peer_bytes)
+
+            box = Box(identity.private_key, peer_key)
+            root_key = sha256(box.shared_key()).digest()
+
+            ratchet = DoubleRatchet(root_key)
+
+            peers[peer_hex] = ratchet
+
+            self.peer_input.clear()
+
+            self.add_message("Global", "[System]", f"✓ Peer added ({peer_hex[:16]}...)")
+
+        except Exception as e:
+            self.add_message("Global", "[System]", f"✗ Invalid peer key: {str(e)}")
 
     # ---------------- PROFILE ---------------- #
 
@@ -236,11 +274,13 @@ class Messenger(QWidget):
     # ---------------- CHAT ---------------- #
 
     def send_message(self):
-        print("Sending message ...")
         text = self.message_input.text().strip()
 
-        if not text or not peers:
-            print("== NO PEERS OR NO TEXT ==")
+        if not text:
+            return
+
+        if not peers:
+            self.add_message(current_room, "[System]", "✗ Add at least one peer first!")
             return
 
         payload = json.dumps({
@@ -249,10 +289,13 @@ class Messenger(QWidget):
             "msg": text
         })
 
-        for ratchet in peers.values():
-            encrypted = ratchet.encrypt(payload.encode())
-            sock.sendall(encrypted)
-            print("Encrypting ...")
+        try:
+            for ratchet in peers.values():
+                encrypted = ratchet.encrypt(payload.encode())
+                sock.sendall(encrypted)
+        except Exception as e:
+            self.add_message(current_room, "[System]", f"✗ Send failed: {str(e)}")
+            return
 
         rooms[current_room].append(("You", text))
         self.add_message(current_room, "You", text)
@@ -269,7 +312,6 @@ class Messenger(QWidget):
         if sender == "You":
             item.setTextAlignment(Qt.AlignRight)
 
-        print("Message Added")
         self.chat_view.addItem(item)
         self.chat_view.scrollToBottom()
 
