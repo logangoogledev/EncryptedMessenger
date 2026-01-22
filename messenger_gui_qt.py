@@ -108,6 +108,26 @@ class Messenger(QWidget):
 
         main_layout.addLayout(header)
 
+        # ---------- PUBLIC KEY DISPLAY ---------- #
+
+        pubkey_layout = QHBoxLayout()
+        pubkey_label = QLabel("Your Public Key:")
+        pubkey_label.setStyleSheet("color:#aaa;font-size:10px;")
+        
+        self.pubkey_display = QLineEdit()
+        self.pubkey_display.setText(identity.public_key.encode().hex())
+        self.pubkey_display.setReadOnly(True)
+        self.pubkey_display.setStyleSheet("font-size:9px;font-family:monospace;")
+        
+        copy_pubkey_btn = QPushButton("Copy")
+        copy_pubkey_btn.clicked.connect(self.copy_pubkey)
+        
+        pubkey_layout.addWidget(pubkey_label)
+        pubkey_layout.addWidget(self.pubkey_display)
+        pubkey_layout.addWidget(copy_pubkey_btn)
+        
+        main_layout.addLayout(pubkey_layout)
+
         # ---------- SPLITTER (RESPONSIVE) ---------- #
 
         splitter = QSplitter(Qt.Horizontal)
@@ -248,6 +268,12 @@ class Messenger(QWidget):
         self.avatar_label.setPixmap(
             pix.scaled(48, 48, Qt.KeepAspectRatio, Qt.SmoothTransformation)
         )
+
+    def copy_pubkey(self):
+        from PySide6.QtWidgets import QApplication
+        clipboard = QApplication.clipboard()
+        clipboard.setText(self.pubkey_display.text())
+        # Optional: show feedback (you could add a status message here)
 
     # ---------------- ROOMS ---------------- #
 
