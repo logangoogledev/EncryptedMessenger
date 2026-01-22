@@ -3,12 +3,14 @@ import socket
 import threading
 import json
 import os
+import base64
+import uuid
 from hashlib import sha256
 
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QTextEdit, QLineEdit, QLabel, QListWidget,
-    QListWidgetItem, QFileDialog, QSplitter, QInputDialog
+    QListWidgetItem, QFileDialog, QSplitter, QInputDialog, QMessageBox
 )
 from PySide6.QtGui import QPixmap, QIcon
 from PySide6.QtCore import Qt, QSize
@@ -24,9 +26,11 @@ identity = Identity()
 sock = socket.socket()
 sock.connect(SERVER)
 
-# ---------------- USER PROFILE ---------------- #
+# ---------------- USER PROFILE & PERSISTENCE ---------------- #
 
 PROFILE_FILE = "profile.json"
+GROUPS_FILE = "groups.json"
+PEER_PROFILES_FILE = "peer_profiles.json"
 
 profile = {
     "nickname": "User",
@@ -37,10 +41,33 @@ if os.path.exists(PROFILE_FILE):
     with open(PROFILE_FILE, "r") as f:
         profile = json.load(f)
 
+# Load saved groups
+def load_groups():
+    if os.path.exists(GROUPS_FILE):
+        with open(GROUPS_FILE, "r") as f:
+            return json.load(f)
+    return {"Global": {"messages": [], "invite_key": ""}}
+
+def save_groups():
+    with open(GROUPS_FILE, "w") as f:
+        json.dump(rooms, f, indent=2)
+
+# Load peer profiles
+def load_peer_profiles():
+    if os.path.exists(PEER_PROFILES_FILE):
+        with open(PEER_PROFILES_FILE, "r") as f:
+            return json.load(f)
+    return {}
+
+def save_peer_profiles():
+    with open(PEER_PROFILES_FILE, "w") as f:
+        json.dump(peer_profiles, f, indent=2)
+
 # ---------------- STATE ---------------- #
 
 peers = {}     # peer_hex -> ratchet
-rooms = {"Global": []}
+peer_profiles = load_peer_profiles()  # peer_hex -> {"nickname": str, "avatar": str (base64)}
+rooms = load_groups()  # room_name -> {"messages": [...], "invite_key": str}
 current_room = "Global"
 
 
@@ -53,20 +80,36 @@ def receive_loop(update_ui):
             if not data:
                 break
 
-            for ratchet in peers.values():
+            for peer_hex, ratchet in peers.items():
                 try:
                     plaintext = ratchet.decrypt(data).decode()
                     payload = json.loads(plaintext)
 
-                    room = payload["room"]
-                    nickname = payload["nick"]
-                    msg = payload["msg"]
+                    room = payload.get("room", "Global")
+                    nickname = payload.get("nick", "Unknown")
+                    msg = payload.get("msg", "")
+                    avatar_b64 = payload.get("avatar", None)
+
+                    # Store peer profile if avatar is included
+                    if avatar_b64:
+                        if peer_hex not in peer_profiles:
+                            peer_profiles[peer_hex] = {}
+                        peer_profiles[peer_hex]["nickname"] = nickname
+                        peer_profiles[peer_hex]["avatar"] = avatar_b64
+                        save_peer_profiles()
 
                     if room not in rooms:
-                        rooms[room] = []
+                        rooms[room] = {"messages": [], "invite_key": ""}
+                        save_groups()
 
-                    rooms[room].append((nickname, msg))
-                    update_ui(room, nickname, msg)
+                    rooms[room]["messages"].append({
+                        "nick": nickname,
+                        "msg": msg,
+                        "peer_hex": peer_hex
+                    })
+                    save_groups()
+                    
+                    update_ui(room, nickname, msg, peer_hex)
                     break
 
                 except:
@@ -145,11 +188,17 @@ class Messenger(QWidget):
         # ---------- ROOM LIST ---------- #
 
         self.room_list = QListWidget()
-        self.room_list.addItem("Global")
         self.room_list.currentTextChanged.connect(self.switch_room)
+
+        # Populate rooms from persistent storage
+        for room_name in rooms.keys():
+            self.room_list.addItem(room_name)
 
         create_room_btn = QPushButton("➕ New Group")
         create_room_btn.clicked.connect(self.create_room)
+        
+        invite_group_btn = QPushButton("📥 Join Group")
+        invite_group_btn.clicked.connect(self.join_group_by_key)
 
         room_panel = QVBoxLayout()
         room_panel_widget = QWidget()
@@ -159,6 +208,7 @@ class Messenger(QWidget):
         room_panel.addWidget(QLabel("Rooms"))
         room_panel.addWidget(self.room_list)
         room_panel.addWidget(create_room_btn)
+        room_panel.addWidget(invite_group_btn)
 
         splitter.addWidget(room_panel_widget)
 
@@ -283,19 +333,62 @@ class Messenger(QWidget):
             self, 
             "Create Group", 
             "Group name:", 
-            QLineEdit.Normal,      # Fourth argument: Echo mode
-            "Friends"    # Fifth argument: Initial text
+            QLineEdit.Normal,
+            "Friends"
         )
 
         if ok and room_name:
             if room_name not in rooms:
-                rooms[room_name] = []
+                # Generate unique invite key for this group
+                invite_key = str(uuid.uuid4())
+                rooms[room_name] = {
+                    "messages": [],
+                    "invite_key": invite_key
+                }
+                save_groups()
                 self.room_list.addItem(room_name)
+                
+                # Show the invite key so user can share it
+                QMessageBox.information(
+                    self,
+                    f"Group '{room_name}' Created",
+                    f"Share this key with friends to invite them:\n\n{invite_key}"
+                )
+
+    def join_group_by_key(self):
+        invite_key, ok = QInputDialog.getText(
+            self,
+            "Join Group",
+            "Enter group invite key:",
+            QLineEdit.Normal
+        )
+        
+        if ok and invite_key:
+            # Find group by invite key
+            found = False
+            for room_name, room_data in rooms.items():
+                if isinstance(room_data, dict) and room_data.get("invite_key") == invite_key:
+                    found = True
+                    self.room_list.addItem(room_name)
+                    self.room_list.setCurrentItem(self.room_list.findItems(room_name, Qt.MatchExactly)[0])
+                    QMessageBox.information(self, "Success", f"✓ Joined group '{room_name}'")
+                    break
+            
+            if not found:
+                QMessageBox.warning(self, "Error", "✗ Invalid invite key")
 
     def switch_room(self, room):
         global current_room
-        current_room = room
-        self.refresh_chat()
+        if room:
+            current_room = room
+            self.refresh_chat()
+
+    # Helper to get avatar as base64
+    def get_avatar_base64(self):
+        if profile["avatar"] and os.path.exists(profile["avatar"]):
+            with open(profile["avatar"], "rb") as f:
+                return base64.b64encode(f.read()).decode()
+        return None
 
     # ---------------- CHAT ---------------- #
 
@@ -306,13 +399,16 @@ class Messenger(QWidget):
             return
 
         if not peers:
-            self.add_message(current_room, "[System]", "✗ Add at least one peer first!")
+            self.add_message(current_room, "[System]", "✗ Add at least one peer first!", None)
             return
 
+        avatar_b64 = self.get_avatar_base64()
+        
         payload = json.dumps({
             "room": current_room,
             "nick": profile["nickname"],
-            "msg": text
+            "msg": text,
+            "avatar": avatar_b64
         })
 
         try:
@@ -320,20 +416,45 @@ class Messenger(QWidget):
                 encrypted = ratchet.encrypt(payload.encode())
                 sock.sendall(encrypted)
         except Exception as e:
-            self.add_message(current_room, "[System]", f"✗ Send failed: {str(e)}")
+            self.add_message(current_room, "[System]", f"✗ Send failed: {str(e)}", None)
             return
 
-        rooms[current_room].append(("You", text))
-        self.add_message(current_room, "You", text)
-
+        if current_room not in rooms:
+            rooms[current_room] = {"messages": [], "invite_key": ""}
+            
+        rooms[current_room]["messages"].append({
+            "nick": "You",
+            "msg": text,
+            "peer_hex": None
+        })
+        save_groups()
+        
+        self.add_message(current_room, "You", text, None)
         self.message_input.clear()
 
-    def add_message(self, room, sender, text):
-
+    def add_message(self, room, sender, text, peer_hex=None):
         if room != current_room:
             return
 
+        # Get avatar for this sender
+        avatar_pixmap = None
+        if peer_hex and peer_hex in peer_profiles:
+            avatar_b64 = peer_profiles[peer_hex].get("avatar")
+            if avatar_b64:
+                try:
+                    avatar_data = base64.b64decode(avatar_b64)
+                    avatar_pixmap = QPixmap()
+                    avatar_pixmap.loadFromData(avatar_data)
+                except:
+                    pass
+        elif sender == "You" and profile["avatar"] and os.path.exists(profile["avatar"]):
+            avatar_pixmap = QPixmap(profile["avatar"])
+
         item = QListWidgetItem(f"{sender}: {text}")
+        
+        if avatar_pixmap:
+            icon = QIcon(avatar_pixmap.scaled(32, 32, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            item.setIcon(icon)
 
         if sender == "You":
             item.setTextAlignment(Qt.AlignRight)
@@ -344,8 +465,20 @@ class Messenger(QWidget):
     def refresh_chat(self):
         self.chat_view.clear()
 
-        for sender, text in rooms[current_room]:
-            self.add_message(current_room, sender, text)
+        if current_room in rooms:
+            room_data = rooms[current_room]
+            messages = room_data.get("messages", []) if isinstance(room_data, dict) else room_data
+            
+            for msg_data in messages:
+                if isinstance(msg_data, dict):
+                    sender = msg_data.get("nick", "Unknown")
+                    text = msg_data.get("msg", "")
+                    peer_hex = msg_data.get("peer_hex")
+                else:
+                    sender, text = msg_data
+                    peer_hex = None
+                
+                self.add_message(current_room, sender, text, peer_hex)
 
     # ---------------- THEME ---------------- #
 

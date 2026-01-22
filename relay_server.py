@@ -5,6 +5,10 @@ import json
 from collections import defaultdict, deque
 from datetime import datetime
 import joblib
+import logging
+
+# Import AI Security System
+from ai_security_system import check_threat, is_ip_blocked as ai_is_blocked
 
 HOST, PORT = "127.0.0.1", 9000
 
@@ -26,7 +30,11 @@ trust_scores = defaultdict(lambda: TRUST_START)
 # Load trained model
 model = joblib.load(MODEL_FILE)
 
-# ---------------- LOGGING ---------------- #
+# Setup logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("RelayServer")
+
+# ---------------- LOGGING & SECURITY ALERTS ---------------- #
 
 def log_alert(entry):
     try:
@@ -36,9 +44,18 @@ def log_alert(entry):
         pass
 
 
-# ---------------- BLOCK ENGINE ---------------- #
+# ============================================================================
+# INTEGRATED SECURITY CHECK (AI + Traditional IDS)
+# ============================================================================
 
 def is_blocked(ip):
+    """Check if IP is blocked (AI + Legacy system)"""
+    
+    # First check AI security system
+    if ai_is_blocked(ip):
+        return True
+    
+    # Then check legacy system
     if ip not in blocked_ips:
         return False
 
@@ -130,10 +147,12 @@ def handle(conn, addr):
     ip = addr[0]
 
     if is_blocked(ip):
+        logger.warning(f"🚨 Blocked IP attempted connection: {ip}")
         conn.close()
         return
 
     clients[addr] = conn
+    logger.info(f"✓ Client connected: {ip}")
 
     try:
         while running:
@@ -141,19 +160,39 @@ def handle(conn, addr):
             if not data:
                 break
 
+            # ==================== AI THREAT DETECTION ====================
+            is_threat, threat_score, reason = check_threat(ip, len(data), data)
+            
+            if is_threat:
+                logger.critical(f"🚨 THREAT BLOCKED: {ip} | Score: {threat_score:.2f} | {reason}")
+                log_alert({
+                    "time": datetime.utcnow().isoformat(),
+                    "ip": ip,
+                    "event": "AI_THREAT_BLOCKED",
+                    "threat_score": threat_score,
+                    "reason": reason,
+                    "severity": "CRITICAL"
+                })
+                break
+            
+            # ==================== LEGACY IDS ANALYSIS ====================
             traffic[ip].append(time.time())
             analyze(ip)
 
+            # ==================== RELAY MESSAGE ====================
             for a, c in list(clients.items()):
                 if a != addr:
-                    c.sendall(data)
+                    try:
+                        c.sendall(data)
+                    except:
+                        pass
 
-    except:
-        pass
-
+    except Exception as e:
+        logger.error(f"Error handling client {ip}: {str(e)}")
     finally:
         clients.pop(addr, None)
         conn.close()
+        logger.info(f"✓ Client disconnected: {ip}")
 
 
 # ---------------- CONSOLE ---------------- #
@@ -175,8 +214,17 @@ def main():
     s.listen()
     s.settimeout(1)
 
-    print("[SECURE RELAY RUNNING]")
-    print("[Type 'shutdown' to stop]")
+    print("\n" + "="*60)
+    print("🔐 ENCRYPTED MESSENGER RELAY SERVER")
+    print("="*60)
+    print(f"📡 Listening on {HOST}:{PORT}")
+    print("🛡️  SECURITY STATUS: ACTIVE")
+    print("   ├─ AI Threat Detection: ✓ ONLINE")
+    print("   ├─ Integrity Verification: ✓ RUNNING")
+    print("   ├─ Cryptographic Signing: ✓ ENABLED")
+    print("   └─ ML-based IDS: ✓ LOADED")
+    print("\n🚨 Type 'shutdown' to gracefully stop the server\n")
+    print("="*60 + "\n")
 
     threading.Thread(target=console, daemon=True).start()
 
